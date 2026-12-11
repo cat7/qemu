@@ -19,7 +19,7 @@ Download
 Ready-made builds for macOS (Apple silicon and Intel) and 64-bit Windows,
 with a GUI for setting up and starting machines:
 
-  https://github.com/cat7/qemu/releases/tag/G5-openbios-2026-11-05
+  https://github.com/cat7/qemu/releases/tag/G5-openbios-2026-12-11
 
 All releases: https://github.com/cat7/qemu/releases
 
