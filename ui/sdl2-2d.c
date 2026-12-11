@@ -71,7 +71,9 @@ void sdl2_2d_present(struct sdl2_console *scon)
     SDL_RenderClear(scon->real_renderer);
     SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
 
-    if (scon->guest_cursor && scon->cursor_texture) {
+    /* with an absolute device the host pointer carries the guest's shape */
+    if (scon->guest_cursor && scon->cursor_texture &&
+        !qemu_input_is_absolute(scon->dcl.con)) {
         SDL_Rect crect;
 
         crect.x = scon->guest_x - scon->cursor_hot_x;
