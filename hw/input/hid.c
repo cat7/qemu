@@ -352,6 +352,10 @@ static inline int int_clamp(int val, int vmin, int vmax)
 void hid_pointer_activate(HIDState *hs)
 {
     if (!hs->ptr.mouse_grabbed) {
+        /* a relative mouse does not take over from an active absolute device */
+        if (hs->kind == HID_MOUSE && qemu_input_is_absolute(NULL)) {
+            return;
+        }
         qemu_input_handler_activate(hs->s);
         hs->ptr.mouse_grabbed = 1;
     }
