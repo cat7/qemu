@@ -347,10 +347,14 @@ static void sdl_grab_start(struct sdl2_console *scon)
      * motion. It leaves the host pointer with no position to be drawn at,
      * which is fine because the 2D path composites the guest's own cursor
      * into the window instead (sdl2_2d_present()). The GL path cannot do
-     * that, so there the old shape-the-host-pointer behaviour stands.
+     * that, so there the old shape-the-host-pointer behaviour stands, as
+     * it does with an absolute device, where the host pointer is the
+     * guest's.
      */
-    if (scon->guest_cursor && scon->opengl) {
+    if (scon->guest_cursor && scon->guest_sprite &&
+        (scon->opengl || qemu_input_is_absolute(con) || absolute_enabled)) {
         SDL_SetCursor(scon->guest_sprite);
+        SDL_ShowCursor(SDL_ENABLE);
         if (!qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled) {
             SDL_WarpMouseInWindow(scon->real_window,
                                   scon->guest_x, scon->guest_y);
@@ -838,10 +842,22 @@ static void sdl_mouse_warp(DisplayChangeListener *dcl,
      * it in the first place. Warping the host pointer back, or churning
      * cursor visibility/shape on every publish, only creates a feedback
      * loop -- seen as a jittery cursor shadowed by a second (host)
-     * pointer. The grab logic in handle_mousemotion() alone governs
-     * host-cursor visibility in absolute mode.
+     * pointer. So only record the state, and while the window has the
+     * pointer show or hide the guest's shape on the host pointer when
+     * the guest turns its cursor on or off.
      */
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+        if (gui_grab && on != scon->guest_cursor) {
+            if (on && scon->guest_sprite) {
+                SDL_SetCursor(scon->guest_sprite);
+                SDL_ShowCursor(SDL_ENABLE);
+            } else if (!on) {
+                sdl_hide_cursor(scon);
+            }
+        }
+        scon->guest_cursor = on;
+        scon->guest_x = x;
+        scon->guest_y = y;
         return;
     }
 
