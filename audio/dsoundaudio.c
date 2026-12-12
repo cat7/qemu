@@ -59,6 +59,8 @@ typedef struct {
     HWVoiceOut hw;
     LPDIRECTSOUNDBUFFER dsound_buffer;
     bool first_time;
+    DWORD last_ppos;    /* play cursor at the previous dsound_buffer_get_free */
+    size_t unplayed;    /* bytes written ahead of last_ppos */
 } DSoundVoiceOut;
 
 typedef struct {
@@ -355,6 +357,8 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
         }
 
         dsound_clear_sample(hw, dsb, s);
+        /* Resynchronise with the cursors once playing. */
+        ds->first_time = true;
 
         hr = IDirectSoundBuffer_Play(dsb, 0, 0, DSBPLAY_LOOPING);
         if (FAILED(hr)) {
@@ -378,15 +382,47 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
     }
 }
 
+/* Silence what the play cursor has passed: len bytes from pos. */
+static void dsound_clear_played(HWVoiceOut *hw, LPDIRECTSOUNDBUFFER dsb,
+                                DWORD pos, DWORD len)
+{
+    LPVOID p1, p2;
+    DWORD blen1, blen2;
+
+    if (dsound_lock_out(dsb, &hw->info, pos, len, &p1, &p2, &blen1, &blen2,
+                        false, AUDIO_DSOUND(hw->s))) {
+        return;
+    }
+    if (p1 && blen1) {
+        audio_pcm_info_clear_buf(&hw->info, p1, blen1 / hw->info.bytes_per_frame);
+    }
+    if (p2 && blen2) {
+        audio_pcm_info_clear_buf(&hw->info, p2, blen2 / hw->info.bytes_per_frame);
+    }
+    dsound_unlock_out(dsb, p1, p2, blen1, blen2);
+}
+
+/*
+ * DirectSound loops its buffer for as long as it plays, and nothing
+ * writes to it once the guest stops sending audio: the buffer would
+ * replay its last contents until new audio arrives. So everything the
+ * play cursor has passed is cleared, and the cursor runs into silence.
+ * When it has passed everything written (an underrun), writing resumes
+ * at the write cursor, so the next audio starts with the usual latency
+ * rather than wherever the old write position happens to be.
+ *
+ * This runs before the voice is written to in each audio tick. A tick
+ * delayed by more than a whole buffer still replays it once.
+ */
 static size_t dsound_buffer_get_free(HWVoiceOut *hw)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
     HRESULT hr;
     DWORD ppos, wpos;
+    size_t played;
 
-    hr = IDirectSoundBuffer_GetCurrentPosition(
-        dsb, &ppos, ds->first_time ? &wpos : NULL);
+    hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
         dsound_logerr(hr, "Could not get playback buffer position");
         return 0;
@@ -395,6 +431,20 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     if (ds->first_time) {
         hw->pos_emul = wpos;
         ds->first_time = false;
+        ds->last_ppos = ppos;
+        ds->unplayed = audio_ring_dist(wpos, ppos, hw->size_emul);
+    }
+
+    played = audio_ring_dist(ppos, ds->last_ppos, hw->size_emul);
+    if (played) {
+        if (played >= ds->unplayed) {
+            hw->pos_emul = wpos;
+            ds->unplayed = audio_ring_dist(wpos, ppos, hw->size_emul);
+        } else {
+            ds->unplayed -= played;
+        }
+        dsound_clear_played(hw, dsb, ds->last_ppos, played);
+        ds->last_ppos = ppos;
     }
 
     return audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
@@ -435,6 +485,7 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
         return 0;
     }
     hw->pos_emul = (hw->pos_emul + len) % hw->size_emul;
+    ds->unplayed += len;
 
     return len;
 }
