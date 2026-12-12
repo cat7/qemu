@@ -866,14 +866,20 @@ static inline unsigned gl_txunit(unsigned un)
  * more: milestone M5 splices the translated `us_main()` into the source
  * below, so a program is per US program per blend variant. The corpus
  * five captures hold contains ten distinct programs, and a guest changes
- * program far less often than it draws, so a small direct-mapped cache
- * keyed on the translation's signature keeps the link count at the
- * number of programs rather than the number of draws.
+ * program far less often than it draws, so a cache keyed on the
+ * translation's signature keeps the link count at the number of programs
+ * rather than the number of draws.
+ *
+ * Mac OS X 10.5 draws its menus with more programs than ten, and a link
+ * costs the host seconds of CPU, so the cache holds plenty and throws out
+ * the program used least recently: a program in steady use is never
+ * evicted, and never relinked.
  */
-#define R350_GL_PROGSLOTS 16
+#define R350_GL_PROGSLOTS 128
 
 typedef struct R350GlProgSlot {
     uint64_t key;               /* 0 = empty */
+    uint64_t used;              /* R350GlCtx.prog_tick at the last use */
     bool add;                   /* which blend variant this is */
     bool tried;                 /* a link was attempted; prog 0 = refused */
     unsigned pending;           /* worker jobs in flight for this slot */
@@ -910,7 +916,7 @@ struct R350GlWorker {
 struct R350GlCtx {
     R350GlPlat plat;
     R350GlProgSlot prog[R350_GL_PROGSLOTS];
-    unsigned prog_next;         /* round-robin victim */
+    uint64_t prog_tick;         /* clock for R350GlProgSlot.used */
     uint64_t prog_hits, prog_links, prog_failed;
     /* the program worker */
     bool async;
@@ -2445,6 +2451,26 @@ static void gl_worker_stop(R350GlCtx *g)
 }
 
 /*
+ * The slot to give a new program: an empty one, else the one used least
+ * recently. A slot with a worker job in flight is never the victim; NULL
+ * when every slot has one.
+ */
+static R350GlProgSlot *gl_prog_victim(R350GlCtx *g)
+{
+    R350GlProgSlot *v = NULL;
+    unsigned k;
+
+    for (k = 0; k < R350_GL_PROGSLOTS; k++) {
+        R350GlProgSlot *sl = &g->prog[k];
+
+        if (!sl->pending && (!v || sl->used < v->used)) {
+            v = sl;
+        }
+    }
+    return v;
+}
+
+/*
  * Whether a draw with this program and write mask would find its
  * pipeline built: 1 yes, 0 not yet (the worker has it; draw in
  * software), -1 the program would not link (nor will it). Without the
@@ -2474,6 +2500,7 @@ int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
         }
     }
     if (sl) {
+        sl->used = ++g->prog_tick;
         if (sl->warm & m) {
             ret = 1;
         } else if (sl->pending) {
@@ -2489,19 +2516,13 @@ int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
         return ret;
     }
     /* a victim with no job in flight; none free means wait */
-    for (k = 0; k < R350_GL_PROGSLOTS; k++) {
-        v = (g->prog_next + k) % R350_GL_PROGSLOTS;
-        if (!g->prog[v].pending) {
-            break;
-        }
-    }
+    sl = gl_prog_victim(g);
     g->w_waits++;
-    if (k == R350_GL_PROGSLOTS) {
+    if (!sl) {
         r350_gl_done(&g->plat);
         return 0;
     }
-    g->prog_next = (v + 1) % R350_GL_PROGSLOTS;
-    sl = &g->prog[v];
+    v = sl - g->prog;
     if (sl->p.prog) {
         gl_flush_queue(g);              /* a queued draw may still use it */
         glDeleteProgram(sl->p.prog);
@@ -2509,6 +2530,7 @@ int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
     memset(sl, 0, sizeof(*sl));
     sl->key = key;
     sl->add = add;
+    sl->used = ++g->prog_tick;
     gl_worker_submit(g, v, add ? R350_GL_WARM_ADD : R350_GL_WARM_MAIN, m,
                      g_strdup(glsl));
     r350_gl_done(&g->plat);
@@ -2552,6 +2574,7 @@ static R350GlProg *gl_prog_for(R350GlCtx *g, const R350GlReq *r, bool add)
     for (k = 0; k < R350_GL_PROGSLOTS; k++) {
         sl = &g->prog[k];
         if (sl->key == r->us_key && sl->add == add) {
+            sl->used = ++g->prog_tick;
             if (sl->p.prog) {
                 g->prog_hits++;
                 return &sl->p;
@@ -2563,22 +2586,17 @@ static R350GlProg *gl_prog_for(R350GlCtx *g, const R350GlReq *r, bool add)
         }
     }
     if (k == R350_GL_PROGSLOTS) {
-        /* a slot with a worker job in flight is never the victim */
-        for (k = 0; k < R350_GL_PROGSLOTS && g->prog[g->prog_next].pending;
-             k++) {
-            g->prog_next = (g->prog_next + 1) % R350_GL_PROGSLOTS;
-        }
-        if (k == R350_GL_PROGSLOTS) {
+        sl = gl_prog_victim(g);
+        if (!sl) {
             return NULL;
         }
-        sl = &g->prog[g->prog_next];
-        g->prog_next = (g->prog_next + 1) % R350_GL_PROGSLOTS;
         if (sl->p.prog) {
             glDeleteProgram(sl->p.prog);
         }
         memset(sl, 0, sizeof(*sl));
         sl->key = r->us_key;
         sl->add = add;
+        sl->used = ++g->prog_tick;
     }
     prog = gl_link(vs_src, add ? fs_head_add : fs_head_main,
                    r->us_glsl, fs_src, &err);
