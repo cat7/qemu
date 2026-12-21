@@ -828,6 +828,24 @@ struct ATIR350State {
      */
     bool gl_zlazy;
     bool zg_ready, zg_on;
+    /*
+     * "gl-program-store": the fragment programs past sessions drew with,
+     * kept in a file and built again while the engine is idle. ps_lock
+     * guards ps_tab, ps_tick and ps_dirty; the preload queue (ps_q,
+     * ps_nq, ps_next) is the engine thread's once realize is done.
+     */
+    char *gl_pstore;
+    char *ps_path;
+    QemuMutex ps_lock;
+    GHashTable *ps_tab;
+    struct R350PsEnt **ps_q;
+    unsigned ps_nq, ps_next;
+    uint64_t ps_tick, ps_last_key;
+    uint16_t ps_last_m;
+    bool ps_on, ps_dirty, ps_touched, ps_last_add;
+    QEMUTimer *ps_timer;
+    Notifier ps_exit;
+    uint64_t gl_ps_loaded, gl_ps_built, gl_ps_failed, gl_ps_saves;
     MemoryRegion zg_io, zg_win;
     uint32_t zg_lo, zg_hi, zg_zlo, zg_zhi;
     uint64_t gl_zlazy_rel, gl_zg_arms, gl_zg_traps, gl_zg_back;
@@ -1208,6 +1226,8 @@ bool ati_r350_gl_zguard(ATIR350State *s, uint32_t off, unsigned len);
 
 bool ati_r350_on_engine(void);
 void ati_r350_engine_wait(ATIR350State *s);
+void ati_r350_pstore_note(ATIR350State *s, uint64_t key, bool add,
+                          const char *glsl, uint32_t wmask);
 
 /*
  * May this thread use the GL target and the command processor's state

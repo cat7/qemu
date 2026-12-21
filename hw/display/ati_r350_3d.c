@@ -9034,6 +9034,9 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
         if (!ready) {
             return r300_gl_fallback(s, R350_GLF_PROGWAIT, prim, nvtx);
         }
+        if (!zonly) {
+            ati_r350_pstore_note(s, key, req.add_blend, glsl, d->wmask);
+        }
     }
     if (!r300_gl_bind(s, d, xr, x0, y0, x1, y1)) {
         return r300_gl_fallback(s, R350_GLF_SURFACE, prim, nvtx);

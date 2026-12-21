@@ -61,6 +61,12 @@ int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
     return g ? FWD(g, prog_ready, key, add, glsl, wmask) : -1;
 }
 
+int ati_r350_gl_prog_preload(R350GlCtx *g, uint64_t key, bool add,
+                             const char *glsl, uint16_t masks)
+{
+    return g ? FWD(g, prog_preload, key, add, glsl, masks) : -1;
+}
+
 void ati_r350_gl_worker_stats(R350GlCtx *g, uint64_t *warms, uint64_t *failed,
                               uint64_t *waits, unsigned *inflight)
 {

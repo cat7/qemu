@@ -24,6 +24,7 @@
 #include "system/physmem.h"
 #include "system/qtest.h"
 #include "system/runstate.h"
+#include "system/system.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "qemu/lockable.h"
@@ -4315,6 +4316,350 @@ static void ati_r350_engine_wptr(ATIR350State *s, uint32_t val)
     qemu_mutex_unlock(&s->engine_lock);
 }
 
+/*
+ * =====================================================================
+ * THE PROGRAM STORE (gl-program-store)
+ * =====================================================================
+ *
+ * Until the host has built a fragment program's pipeline the guest's
+ * draws with it run in software, and building one costs from a few
+ * milliseconds to seconds, by host driver and by whether the driver's
+ * own shader cache still holds it. The store keeps the text of every
+ * program drawn with on the GPU, with its blend variant and the colour
+ * masks it was drawn under, in a file; the next session's engine thread
+ * builds them all again while it has nothing else to do, which is the
+ * boot, before the window server asks for any of them.
+ *
+ * An entry cannot go stale: its key is a hash of the text, checked on
+ * load, so a translator that writes a program differently gives it a
+ * new key, and the old entry is simply never asked for. The R350_PS_MAX
+ * most recently drawn with are kept. Saved within R350_PS_SAVE_MS of a
+ * new program or mask, and at exit when only the order of use changed;
+ * merged with what another session wrote meanwhile, through a rename so
+ * that a reader never sees half a file.
+ */
+#define R350_PS_MAX         128
+#define R350_PS_TEXT_MAX    (256 * KiB)
+#define R350_PS_SAVE_MS     10000
+#define R350_PS_MAGIC       "qemu-ati-r350-programs 1\n"
+
+typedef struct R350PsEnt {
+    uint64_t key;
+    uint64_t used;
+    uint16_t masks;
+    bool add;
+    bool done;
+    char *glsl;
+} R350PsEnt;
+
+static guint ati_r350_ps_hash(gconstpointer p)
+{
+    const R350PsEnt *e = p;
+
+    return (guint)(e->key ^ (e->key >> 32)) ^ e->add;
+}
+
+static gboolean ati_r350_ps_equal(gconstpointer a, gconstpointer b)
+{
+    const R350PsEnt *x = a, *y = b;
+
+    return x->key == y->key && x->add == y->add;
+}
+
+static void ati_r350_ps_free(gpointer p)
+{
+    R350PsEnt *e = p;
+
+    if (e) {
+        g_free(e->glsl);
+        g_free(e);
+    }
+}
+
+/* the entries of a store file, oldest first; none if it is not one */
+static GPtrArray *ati_r350_ps_parse(const char *buf, gsize len)
+{
+    GPtrArray *a = g_ptr_array_new_with_free_func(ati_r350_ps_free);
+    gsize pos = strlen(R350_PS_MAGIC);
+
+    if (len < pos || memcmp(buf, R350_PS_MAGIC, pos)) {
+        return a;
+    }
+    while (pos < len) {
+        const char *nl = memchr(buf + pos, '\n', len - pos);
+        char line[96];
+        uint64_t key, h = 1469598103934665603ULL;
+        unsigned add, masks, n, k;
+        R350PsEnt *e;
+
+        if (!nl || nl - (buf + pos) >= sizeof(line)) {
+            break;
+        }
+        memcpy(line, buf + pos, nl - (buf + pos));
+        line[nl - (buf + pos)] = 0;
+        if (sscanf(line, "P %" SCNx64 " %u %x %u", &key, &add, &masks,
+                   &n) != 4 || add > 1 || masks > 0xffff || !n ||
+            n > R350_PS_TEXT_MAX) {
+            break;
+        }
+        pos = nl - buf + 1;
+        if (len - pos < (gsize)n + 1 || buf[pos + n] != '\n') {
+            break;
+        }
+        for (k = 0; k < n && buf[pos + k]; k++) {
+            h = (h ^ (uint8_t)buf[pos + k]) * 1099511628211ULL;
+        }
+        if (k == n && (h | 1) == key) {
+            e = g_new0(R350PsEnt, 1);
+            e->key = key;
+            e->add = add;
+            e->masks = masks;
+            e->glsl = g_strndup(buf + pos, n);
+            g_ptr_array_add(a, e);
+        }
+        pos += n + 1;
+    }
+    return a;
+}
+
+/* a newer use first */
+static gint ati_r350_ps_newer(gconstpointer a, gconstpointer b)
+{
+    const R350PsEnt *x = *(R350PsEnt *const *)a, *y = *(R350PsEnt *const *)b;
+
+    return x->used < y->used ? 1 : x->used > y->used ? -1 : 0;
+}
+
+static void ati_r350_pstore_save(ATIR350State *s, bool order)
+{
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GPtrArray) all = NULL;
+    g_autoptr(GString) out = NULL;
+    gchar *old = NULL;
+    gsize olen = 0;
+    GHashTableIter it;
+    gpointer v;
+    unsigned k, n;
+
+    if (!s->ps_on) {
+        return;
+    }
+    qemu_mutex_lock(&s->ps_lock);
+    if (!s->ps_dirty && !(order && s->ps_touched)) {
+        qemu_mutex_unlock(&s->ps_lock);
+        return;
+    }
+    s->ps_dirty = s->ps_touched = false;
+    if (g_file_get_contents(s->ps_path, &old, &olen, NULL)) {
+        g_autoptr(GPtrArray) disk = ati_r350_ps_parse(old, olen);
+
+        /* what another session added since; older than anything seen */
+        for (k = 0; k < disk->len; k++) {
+            R350PsEnt *e = g_ptr_array_index(disk, k);
+
+            if (!g_hash_table_contains(s->ps_tab, e)) {
+                g_ptr_array_index(disk, k) = NULL;
+                e->used = 0;
+                g_hash_table_add(s->ps_tab, e);
+            }
+        }
+        g_free(old);
+    }
+    all = g_ptr_array_new();
+    g_hash_table_iter_init(&it, s->ps_tab);
+    while (g_hash_table_iter_next(&it, &v, NULL)) {
+        g_ptr_array_add(all, v);
+    }
+    g_ptr_array_sort(all, ati_r350_ps_newer);
+    for (k = R350_PS_MAX; k < all->len; k++) {
+        g_hash_table_remove(s->ps_tab, g_ptr_array_index(all, k));
+    }
+    n = MIN(all->len, R350_PS_MAX);
+    out = g_string_new(R350_PS_MAGIC);
+    for (k = n; k-- > 0;) {
+        const R350PsEnt *e = g_ptr_array_index(all, k);
+
+        g_string_append_printf(out, "P %016" PRIx64 " %u %04x %zu\n",
+                               e->key, e->add, e->masks, strlen(e->glsl));
+        g_string_append(out, e->glsl);
+        g_string_append_c(out, '\n');
+    }
+    qemu_mutex_unlock(&s->ps_lock);
+    if (g_file_set_contents(s->ps_path, out->str, out->len, &err)) {
+        s->gl_ps_saves++;
+    } else if (!s->gl_ps_saves++) {
+        warn_report("ati-r350: cannot write the program store %s: %s",
+                    s->ps_path, err->message);
+    }
+}
+
+static void ati_r350_pstore_tick(void *opaque)
+{
+    ATIR350State *s = opaque;
+
+    ati_r350_pstore_save(s, false);
+    timer_mod(s->ps_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + R350_PS_SAVE_MS);
+}
+
+static void ati_r350_pstore_atexit(Notifier *n, void *data)
+{
+    ati_r350_pstore_save(container_of(n, ATIR350State, ps_exit), true);
+}
+
+/* the draw path: this program was drawn with on the GPU */
+void ati_r350_pstore_note(ATIR350State *s, uint64_t key, bool add,
+                          const char *glsl, uint32_t wmask)
+{
+    R350PsEnt t = { .key = key, .add = add }, *e;
+    unsigned r = !!(wmask & 0x00ff0000), gr = !!(wmask & 0x0000ff00);
+    unsigned b = !!(wmask & 0x000000ff), a = !!(wmask & 0xff000000);
+    uint16_t m = 1u << (r | gr << 1 | b << 2 | a << 3);
+
+    if (!s->ps_on) {
+        return;
+    }
+    if (key == s->ps_last_key && add == s->ps_last_add &&
+        (m & s->ps_last_m)) {
+        return;
+    }
+    qemu_mutex_lock(&s->ps_lock);
+    e = g_hash_table_lookup(s->ps_tab, &t);
+    if (!e) {
+        e = g_new0(R350PsEnt, 1);
+        e->key = key;
+        e->add = add;
+        e->glsl = g_strdup(glsl);
+        g_hash_table_add(s->ps_tab, e);
+    }
+    if (e->masks & m) {
+        s->ps_touched = true;
+    } else {
+        e->masks |= m;
+        s->ps_dirty = true;
+    }
+    e->used = ++s->ps_tick;
+    s->ps_last_key = key;
+    s->ps_last_add = add;
+    s->ps_last_m = e->masks;
+    qemu_mutex_unlock(&s->ps_lock);
+}
+
+static void ati_r350_pstore_init(ATIR350State *s)
+{
+    g_autofree char *dir = NULL;
+    g_autoptr(GPtrArray) a = NULL;
+    gchar *buf = NULL;
+    gsize len = 0;
+    unsigned k;
+
+    if (!s->gl_ctx || (s->gl_pstore && (!s->gl_pstore[0] ||
+                                        !strcmp(s->gl_pstore, "off")))) {
+        return;
+    }
+    s->ps_path = !s->gl_pstore || !strcmp(s->gl_pstore, "auto")
+        ? g_build_filename(g_get_user_cache_dir(), "qemu",
+                           "ati-r350-programs", NULL)
+        : g_strdup(s->gl_pstore);
+    dir = g_path_get_dirname(s->ps_path);
+    g_mkdir_with_parents(dir, 0700);
+    qemu_mutex_init(&s->ps_lock);
+    s->ps_tab = g_hash_table_new_full(ati_r350_ps_hash, ati_r350_ps_equal,
+                                      ati_r350_ps_free, NULL);
+    if (g_file_get_contents(s->ps_path, &buf, &len, NULL)) {
+        a = ati_r350_ps_parse(buf, len);
+        g_free(buf);
+        s->ps_q = g_new0(R350PsEnt *, a->len);
+        for (k = 0; k < a->len; k++) {
+            R350PsEnt *e = g_ptr_array_index(a, k), *c;
+
+            if (g_hash_table_contains(s->ps_tab, e)) {
+                continue;
+            }
+            /* the queue has its own copy: a save may drop the table's */
+            c = g_memdup2(e, sizeof(*e));
+            c->glsl = g_strdup(e->glsl);
+            s->ps_q[s->ps_nq++] = c;
+            e->used = ++s->ps_tick;
+            g_ptr_array_index(a, k) = NULL;
+            g_hash_table_add(s->ps_tab, e);
+        }
+        s->gl_ps_loaded = s->ps_nq;
+    }
+    s->ps_on = true;
+    s->ps_timer = timer_new_ms(QEMU_CLOCK_REALTIME, ati_r350_pstore_tick, s);
+    timer_mod(s->ps_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + R350_PS_SAVE_MS);
+    s->ps_exit.notify = ati_r350_pstore_atexit;
+    qemu_add_exit_notifier(&s->ps_exit);
+}
+
+static void ati_r350_pstore_fini(ATIR350State *s)
+{
+    unsigned k;
+
+    if (!s->ps_on) {
+        return;
+    }
+    ati_r350_pstore_save(s, true);
+    qemu_remove_exit_notifier(&s->ps_exit);
+    timer_free(s->ps_timer);
+    s->ps_on = false;
+    for (k = 0; k < s->ps_nq; k++) {
+        ati_r350_ps_free(s->ps_q[k]);
+    }
+    g_free(s->ps_q);
+    s->ps_q = NULL;
+    s->ps_nq = s->ps_next = 0;
+    g_hash_table_destroy(s->ps_tab);
+    qemu_mutex_destroy(&s->ps_lock);
+    g_free(s->ps_path);
+}
+
+/*
+ * The engine thread, with engine_lock held and the engine idle: build
+ * stored programs until one is finished or a kick arrives. Whether one
+ * was, so that it is worth going on at once.
+ */
+static bool ati_r350_pstore_step(ATIR350State *s)
+{
+    bool done = false;
+    unsigned i;
+
+    qemu_event_reset(&s->engine_idle);
+    qatomic_store_release(&s->engine_busy, true);
+    qemu_mutex_unlock(&s->engine_lock);
+    for (i = s->ps_next; i < s->ps_nq && !done &&
+                         !qatomic_read(&s->engine_kick); i++) {
+        R350PsEnt *e = s->ps_q[i];
+        int r;
+
+        if (e->done) {
+            continue;
+        }
+        r = ati_r350_gl_prog_preload(s->gl_ctx, e->key, e->add, e->glsl,
+                                     e->masks);
+        if (r) {
+            e->done = done = true;
+            if (r > 0) {
+                s->gl_ps_built++;
+            } else {
+                s->gl_ps_failed++;
+            }
+        }
+    }
+    while (s->ps_next < s->ps_nq && s->ps_q[s->ps_next]->done) {
+        s->ps_next++;
+    }
+    ati_r350_gl_unbind(s->gl_ctx);
+    qemu_mutex_lock(&s->engine_lock);
+    if (!s->engine_kick) {
+        qatomic_store_release(&s->engine_busy, false);
+        qemu_event_set(&s->engine_idle);
+    }
+    return done;
+}
+
 static void *ati_r350_engine_thread(void *opaque)
 {
     ATIR350State *s = opaque;
@@ -4325,6 +4670,12 @@ static void *ati_r350_engine_thread(void *opaque)
     qemu_mutex_lock(&s->engine_lock);
     for (;;) {
         while (!s->engine_kick && !s->engine_quit) {
+            if (s->ps_next < s->ps_nq) {
+                if (s->engine_busy || !ati_r350_pstore_step(s)) {
+                    qemu_cond_timedwait(&s->engine_cond, &s->engine_lock, 20);
+                }
+                continue;
+            }
             qemu_cond_wait(&s->engine_cond, &s->engine_lock);
         }
         if (s->engine_quit) {
@@ -5562,6 +5913,7 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
         s->dvi_ddc_sda = 1;
     }
     ati_r350_raster_init(s);
+    ati_r350_pstore_init(s);
     ati_r350_engine_init(s);
     ati_r350_disp_init(s);
     /* see "LOCKLESS REGISTER ACCESS"; BAR1 reaches only BQL registers */
@@ -5578,6 +5930,7 @@ static void ati_r350_exit(PCIDevice *dev)
 
     ati_r350_disp_fini(s);
     ati_r350_engine_fini(s);
+    ati_r350_pstore_fini(s);
     ati_r350_raster_fini(s);
     timer_free(s->vblank_timer);
     timer_free(s->vblank_end_timer);
@@ -5668,6 +6021,7 @@ static const Property ati_r350_properties[] = {
      */
     DEFINE_PROP_STRING("gl", ATIR350State, gl_path),
     DEFINE_PROP_STRING("gl-api", ATIR350State, gl_api),
+    DEFINE_PROP_STRING("gl-program-store", ATIR350State, gl_pstore),
     /*
      * Diagnostic only (milestone M4): translate each vertex program the
      * guest uploads to GLSL and count whether the translator could
@@ -6086,6 +6440,14 @@ static char *ati_r350_get_gl(Object *obj, Error **errp)
         g_string_append_printf(out, "\nfragment shaders: %" PRIu64
                                " cache hits, %" PRIu64 " linked, %" PRIu64
                                " would not build", ph, pl, pf);
+        g_string_append_printf(out, "\nprogram store %s: %" PRIu64
+                               " stored, %" PRIu64 " built ahead, %" PRIu64
+                               " would not build, %u waiting, %" PRIu64
+                               " saves", s->ps_on ? "on" : "off",
+                               s->gl_ps_loaded, s->gl_ps_built,
+                               s->gl_ps_failed,
+                               s->ps_on ? s->ps_nq - s->ps_next : 0,
+                               s->gl_ps_saves);
         if (s->gl_async) {
             uint64_t wl, ww, wq;
             unsigned wi;

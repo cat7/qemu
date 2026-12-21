@@ -1039,6 +1039,13 @@ static int mtl_prog_find(R350MtlCtx *g, uint64_t key)
     return -1;
 }
 
+int ati_r350_gl_prog_preload(R350MtlCtx *g, uint64_t key, bool add,
+                             const char *glsl, uint16_t masks)
+{
+    /* the write mask is a uniform here: one pipeline serves every mask */
+    return ati_r350_gl_prog_ready(g, key, add, glsl, 0xffffffffu);
+}
+
 int ati_r350_gl_prog_ready(R350MtlCtx *g, uint64_t key, bool add,
                            const char *glsl, uint32_t wmask)
 {
