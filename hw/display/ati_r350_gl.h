@@ -320,6 +320,14 @@ int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
                            const char *glsl, uint32_t wmask);
 void ati_r350_gl_worker_stats(R350GlCtx *g, uint64_t *warms, uint64_t *failed,
                               uint64_t *waits, unsigned *inflight);
+/*
+ * Build a program a past session used before the guest asks for it: the
+ * pipeline for every colour-mask variant in `masks` (bit n = channels
+ * r|g<<1|b<<2|a<<3) and the caller's own link. 1 built, 0 in progress
+ * (call again), -1 it will not link. The command processor's thread only.
+ */
+int ati_r350_gl_prog_preload(R350GlCtx *g, uint64_t key, bool add,
+                             const char *glsl, uint16_t masks);
 
 /*
  * Size the resident render target to at least w x h. Returns false if

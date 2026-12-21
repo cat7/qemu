@@ -30,6 +30,7 @@
 #define ati_r350_gl_close           R350_GPU_P(close)
 #define ati_r350_gl_prog_ready      R350_GPU_P(prog_ready)
 #define ati_r350_gl_worker_stats    R350_GPU_P(worker_stats)
+#define ati_r350_gl_prog_preload    R350_GPU_P(prog_preload)
 #define ati_r350_gl_target          R350_GPU_P(target)
 #define ati_r350_gl_seed            R350_GPU_P(seed)
 #define ati_r350_gl_fetch           R350_GPU_P(fetch)
@@ -61,6 +62,8 @@
                        uint32_t wmask);                                     \
     void P##_worker_stats(T *g, uint64_t *warms, uint64_t *failed,          \
                           uint64_t *waits, unsigned *inflight);             \
+    int P##_prog_preload(T *g, uint64_t key, bool add, const char *glsl,    \
+                         uint16_t masks);                                   \
     bool P##_target(T *g, int w, int h, bool *lost);                        \
     bool P##_seed(T *g, int x0, int y0, int w, int h,                       \
                   const uint8_t *base, unsigned pitch, unsigned xr);        \

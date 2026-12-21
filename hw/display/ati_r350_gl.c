@@ -2564,12 +2564,26 @@ static bool gl_prog_cached(R350GlCtx *g, const R350GlReq *r, bool add)
     return false;
 }
 
-static R350GlProg *gl_prog_for(R350GlCtx *g, const R350GlReq *r, bool add)
+/* this context's own link of the slot's program; prog 0 = refused */
+static void gl_prog_link(R350GlCtx *g, R350GlProgSlot *sl, const char *glsl)
 {
     const char *err = NULL;
+
+    sl->p.prog = gl_link(vs_src, sl->add ? fs_head_add : fs_head_main,
+                         glsl, fs_src, &err);
+    sl->tried = true;
+    if (!sl->p.prog) {
+        g->prog_failed++;
+        return;
+    }
+    g->prog_links++;
+    gl_prog_locs(&sl->p);
+}
+
+static R350GlProg *gl_prog_for(R350GlCtx *g, const R350GlReq *r, bool add)
+{
     R350GlProgSlot *sl;
     unsigned k;
-    GLuint prog;
 
     for (k = 0; k < R350_GL_PROGSLOTS; k++) {
         sl = &g->prog[k];
@@ -2598,17 +2612,67 @@ static R350GlProg *gl_prog_for(R350GlCtx *g, const R350GlReq *r, bool add)
         sl->add = add;
         sl->used = ++g->prog_tick;
     }
-    prog = gl_link(vs_src, add ? fs_head_add : fs_head_main,
-                   r->us_glsl, fs_src, &err);
-    sl->p.prog = prog;
-    sl->tried = true;
-    if (!prog) {
-        g->prog_failed++;
-        return NULL;
+    gl_prog_link(g, sl, r->us_glsl);
+    return sl->p.prog ? &sl->p : NULL;
+}
+
+int ati_r350_gl_prog_preload(R350GlCtx *g, uint64_t key, bool add,
+                             const char *glsl, uint16_t masks)
+{
+    R350GlProgSlot *sl = NULL;
+    unsigned k;
+    int ret;
+
+    if (!g) {
+        return -1;
     }
-    g->prog_links++;
-    gl_prog_locs(&sl->p);
-    return &sl->p;
+    r350_gl_makecurrent(&g->plat);
+    if (g->async) {
+        gl_worker_drain(g);
+    }
+    for (k = 0; k < R350_GL_PROGSLOTS && !sl; k++) {
+        if (g->prog[k].key == key && g->prog[k].add == add) {
+            sl = &g->prog[k];
+        }
+    }
+    if (!sl) {
+        sl = gl_prog_victim(g);
+        if (!sl) {
+            r350_gl_done(&g->plat);
+            return 0;
+        }
+        if (sl->p.prog) {
+            gl_flush_queue(g);
+            glDeleteProgram(sl->p.prog);
+        }
+        memset(sl, 0, sizeof(*sl));
+        sl->key = key;
+        sl->add = add;
+        sl->used = ++g->prog_tick;
+    }
+    masks = masks ? masks : 1u << 15;
+    if (sl->tried && !sl->p.prog) {
+        ret = -1;
+    } else if (g->async && (masks & ~sl->warm)) {
+        uint16_t m = masks & ~sl->warm;
+
+        while (m && !sl->pending) {
+            uint16_t b = m & -m;
+
+            gl_worker_submit(g, sl - g->prog,
+                             add ? R350_GL_WARM_ADD : R350_GL_WARM_MAIN, b,
+                             g_strdup(glsl));
+            m &= ~b;
+        }
+        ret = 0;
+    } else {
+        if (!sl->p.prog) {
+            gl_prog_link(g, sl, glsl);
+        }
+        ret = sl->p.prog ? 1 : -1;
+    }
+    r350_gl_done(&g->plat);
+    return ret;
 }
 
 R350GlCtx *ati_r350_gl_open(const char **err, unsigned workers)
@@ -4030,6 +4094,12 @@ void ati_r350_gl_close(R350GlCtx *g)
 
 int ati_r350_gl_prog_ready(R350GlCtx *g, uint64_t key, bool add,
                            const char *glsl, uint32_t wmask)
+{
+    return -1;
+}
+
+int ati_r350_gl_prog_preload(R350GlCtx *g, uint64_t key, bool add,
+                             const char *glsl, uint16_t masks)
 {
     return -1;
 }
