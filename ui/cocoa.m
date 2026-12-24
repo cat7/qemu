@@ -489,9 +489,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (NSSize) screenSafeAreaSize
 {
     NSSize size = [[[self window] screen] frame].size;
-    NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
-    size.width -= insets.left + insets.right;
-    size.height -= insets.top + insets.bottom;
+    if (@available(macOS 12.0, *)) {
+        NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
+        size.width -= insets.left + insets.right;
+        size.height -= insets.top + insets.bottom;
+    }
     return size;
 }
 

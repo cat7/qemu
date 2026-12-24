@@ -1418,12 +1418,16 @@ R350MtlCtx *ati_r350_gl_open(const char **err, unsigned workers)
         MTLCompileOptions *opt;
         NSError *e = nil;
         char *probe;
+        bool apple_gpu = false;
 
         if (!dev) {
             *err = "no Metal device";
             return NULL;
         }
-        if (![dev supportsFamily:MTLGPUFamilyApple1]) {
+        if (@available(macOS 10.15, *)) {
+            apple_gpu = [dev supportsFamily:MTLGPUFamilyApple1];
+        }
+        if (!apple_gpu) {
             /* the blend reads the colour attachment in the fragment stage */
             [dev release];
             *err = "the Metal backend needs an Apple GPU";

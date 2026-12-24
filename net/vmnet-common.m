@@ -300,11 +300,13 @@ int vmnet_if_create(NetClientState *nc,
         DISPATCH_QUEUE_SERIAL
     );
 
-    xpc_dictionary_set_bool(
-        if_desc,
-        vmnet_allocate_mac_address_key,
-        false
-    );
+    if (@available(macOS 10.15, *)) {
+        xpc_dictionary_set_bool(
+            if_desc,
+            vmnet_allocate_mac_address_key,
+            false
+        );
+    }
 
 #ifdef DEBUG
     qemu_log("vmnet.start.interface_desc:\n");
