@@ -34,6 +34,19 @@ static bool validate_options(const Netdev *netdev, Error **errp)
         return false;
     }
 
+    if (__builtin_available(macOS 10.15, *)) {
+    } else if (options->start_address || options->nat66_prefix) {
+        error_setg(errp, "'start-address' and 'nat66-prefix' "
+                   "need macOS 10.15 or later");
+        return false;
+    }
+
+    if (__builtin_available(macOS 11.0, *)) {
+    } else if (options->isolated) {
+        error_setg(errp, "'isolated' needs macOS 11 or later");
+        return false;
+    }
+
     return true;
 }
 
@@ -48,29 +61,33 @@ static xpc_object_t build_if_desc(const Netdev *netdev)
         VMNET_SHARED_MODE
     );
 
-    if (options->nat66_prefix) {
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_nat66_prefix_key,
-                                  options->nat66_prefix);
+    if (__builtin_available(macOS 10.15, *)) {
+        if (options->nat66_prefix) {
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_nat66_prefix_key,
+                                      options->nat66_prefix);
+        }
+
+        if (options->start_address) {
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_start_address_key,
+                                      options->start_address);
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_end_address_key,
+                                      options->end_address);
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_subnet_mask_key,
+                                      options->subnet_mask);
+        }
     }
 
-    if (options->start_address) {
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_start_address_key,
-                                  options->start_address);
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_end_address_key,
-                                  options->end_address);
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_subnet_mask_key,
-                                  options->subnet_mask);
+    if (__builtin_available(macOS 11.0, *)) {
+        xpc_dictionary_set_bool(
+            if_desc,
+            vmnet_enable_isolation_key,
+            options->isolated
+        );
     }
-
-    xpc_dictionary_set_bool(
-        if_desc,
-        vmnet_enable_isolation_key,
-        options->isolated
-    );
 
     return if_desc;
 }

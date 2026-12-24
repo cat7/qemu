@@ -4018,6 +4018,14 @@ BlockDriver bdrv_file = {
 #if defined(HAVE_HOST_BLOCK_DEVICE)
 
 #if defined(__APPLE__) && defined(__MACH__)
+/* IOMainPort is the macOS 12 name */
+#if !defined(MAC_OS_VERSION_12_0) || \
+    MAC_OS_X_VERSION_MIN_REQUIRED < MAC_OS_VERSION_12_0
+#define IOMainPort IOMasterPort
+#endif
+#endif
+
+#if defined(__APPLE__) && defined(__MACH__)
 static kern_return_t GetBSDPath(io_iterator_t mediaIterator, char *bsdPath,
                                 CFIndex maxPathSize, int flags);
 

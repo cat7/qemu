@@ -17,6 +17,7 @@
 #include <vmnet/vmnet.h>
 
 
+API_AVAILABLE(macos(10.15))
 static bool validate_ifname(const char *ifname)
 {
     xpc_object_t shared_if_list = vmnet_copy_shared_interface_list();
@@ -37,6 +38,7 @@ done:
 }
 
 
+API_AVAILABLE(macos(10.15))
 static char* get_valid_ifnames(void)
 {
     xpc_object_t shared_if_list = vmnet_copy_shared_interface_list();
@@ -66,6 +68,7 @@ done:
 }
 
 
+API_AVAILABLE(macos(10.15))
 static bool validate_options(const Netdev *netdev, Error **errp)
 {
     const NetdevVmnetBridgedOptions *options = &(netdev->u.vmnet_bridged);
@@ -92,6 +95,7 @@ static bool validate_options(const Netdev *netdev, Error **errp)
 }
 
 
+API_AVAILABLE(macos(10.15))
 static xpc_object_t build_if_desc(const Netdev *netdev)
 {
     const NetdevVmnetBridgedOptions *options = &(netdev->u.vmnet_bridged);
@@ -106,9 +110,11 @@ static xpc_object_t build_if_desc(const Netdev *netdev)
                               vmnet_shared_interface_name_key,
                               options->ifname);
 
-    xpc_dictionary_set_bool(if_desc,
-                            vmnet_enable_isolation_key,
-                            options->isolated);
+    if (@available(macOS 11.0, *)) {
+        xpc_dictionary_set_bool(if_desc,
+                                vmnet_enable_isolation_key,
+                                options->isolated);
+    }
 
     return if_desc;
 }
@@ -130,12 +136,21 @@ int net_init_vmnet_bridged(const Netdev *netdev, const char *name,
     xpc_object_t if_desc;
     int result = -1;
 
-    if (!validate_options(netdev, errp)) {
-        return result;
-    }
+    if (@available(macOS 10.15, *)) {
+        if (!validate_options(netdev, errp)) {
+            return result;
+        }
+        if (@available(macOS 11.0, *)) {
+        } else if (netdev->u.vmnet_bridged.isolated) {
+            error_setg(errp, "'isolated' needs macOS 11 or later");
+            return result;
+        }
 
-    if_desc = build_if_desc(netdev);
-    result = vmnet_if_create(nc, if_desc, errp);
-    xpc_release(if_desc);
+        if_desc = build_if_desc(netdev);
+        result = vmnet_if_create(nc, if_desc, errp);
+        xpc_release(if_desc);
+    } else {
+        error_setg(errp, "vmnet-bridged needs macOS 10.15 or later");
+    }
     return result;
 }

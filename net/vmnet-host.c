@@ -41,6 +41,18 @@ static bool validate_options(const Netdev *netdev, Error **errp)
         return false;
     }
 
+    if (__builtin_available(macOS 10.15, *)) {
+    } else if (options->start_address) {
+        error_setg(errp, "'start-address' needs macOS 10.15 or later");
+        return false;
+    }
+
+    if (__builtin_available(macOS 11.0, *)) {
+    } else if (options->isolated || options->net_uuid) {
+        error_setg(errp, "'isolated' and 'net-uuid' need macOS 11 or later");
+        return false;
+    }
+
     return true;
 }
 
@@ -53,28 +65,32 @@ static xpc_object_t build_if_desc(const Netdev *netdev)
                               vmnet_operation_mode_key,
                               VMNET_HOST_MODE);
 
-    xpc_dictionary_set_bool(if_desc,
-                            vmnet_enable_isolation_key,
-                            options->isolated);
+    if (__builtin_available(macOS 11.0, *)) {
+        xpc_dictionary_set_bool(if_desc,
+                                vmnet_enable_isolation_key,
+                                options->isolated);
 
-    QemuUUID net_uuid;
-    if (options->net_uuid) {
-        qemu_uuid_parse(options->net_uuid, &net_uuid);
-        xpc_dictionary_set_uuid(if_desc,
-                                vmnet_network_identifier_key,
-                                net_uuid.data);
+        QemuUUID net_uuid;
+        if (options->net_uuid) {
+            qemu_uuid_parse(options->net_uuid, &net_uuid);
+            xpc_dictionary_set_uuid(if_desc,
+                                    vmnet_network_identifier_key,
+                                    net_uuid.data);
+        }
     }
 
-    if (options->start_address) {
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_start_address_key,
-                                  options->start_address);
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_end_address_key,
-                                  options->end_address);
-        xpc_dictionary_set_string(if_desc,
-                                  vmnet_subnet_mask_key,
-                                  options->subnet_mask);
+    if (__builtin_available(macOS 10.15, *)) {
+        if (options->start_address) {
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_start_address_key,
+                                      options->start_address);
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_end_address_key,
+                                      options->end_address);
+            xpc_dictionary_set_string(if_desc,
+                                      vmnet_subnet_mask_key,
+                                      options->subnet_mask);
+        }
     }
 
     return if_desc;

@@ -844,7 +844,7 @@ size_t qemu_get_host_physmem(void);
  * Toggle write/execute on the pages marked MAP_JIT
  * for the current thread.
  */
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(__aarch64__)
 /*
  * The thread's last setting: 1 execute, -1 write, 0 not set yet. Every TB
  * entry asks for execute, and the toggle itself is costly on Apple Silicon,

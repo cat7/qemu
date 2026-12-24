@@ -21,6 +21,12 @@
 #include <IOKit/storage/IOMedia.h>
 #include <DiskArbitration/DiskArbitration.h>
 
+/* kIOMainPortDefault is the macOS 12 name */
+#if !defined(MAC_OS_VERSION_12_0) || \
+    MAC_OS_X_VERSION_MIN_REQUIRED < MAC_OS_VERSION_12_0
+#define kIOMainPortDefault kIOMasterPortDefault
+#endif
+
 #define CD_DEVICE_CLASS     "IOCDBlockStorageDevice"
 #define IMAGE_PREFIX        "image:"
 #define IMAGE_DEVICE_CLASS  "IOHDIXHDDriveOutKernel"
