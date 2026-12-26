@@ -16,10 +16,11 @@ QEMU as a whole is released under the GNU General Public License, version
 Download
 ========
 
-Ready-made builds for macOS (Apple silicon and Intel) and 64-bit Windows,
+Ready-made builds for macOS (10.13 or later on Intel, 11 or later on Apple
+silicon) and 64-bit Windows,
 with a GUI for setting up and starting machines:
 
-  https://github.com/cat7/qemu/releases/tag/G5-openbios-2026-12-11
+  https://github.com/cat7/qemu/releases/tag/G5-openbios-2026-12-26
 
 All releases: https://github.com/cat7/qemu/releases
 
